@@ -689,3 +689,88 @@ def test_blended_no_weekly_gain_pays_long_term_earners_and_bond_gate_applies():
     assert w == {"a": pytest.approx(0.125 / 0.3125), "b": pytest.approx(0.1875 / 0.3125)}
     assert ab.blended_weights(paid, lt, {"E1": 40_000}, R2) == {"a": pytest.approx(1.0)}
     assert ab.blended_weights({"E1": {"a": 0.0}}, {}, None, R2) == {}
+
+
+# ── forex books from FOREX_BOOKS_FROM_S (Whit 2026-11-29) ───────────────────
+FX_ARM = ab.FOREX_BOOKS_FROM_S * 1000
+FX_UNI = dict(UNI, GBPUSD="forex", USDJPY="forex", AUDUSD="forex", USDCAD="forex",
+              AUDNZD="forex", USDCHF="forex")
+
+
+def fxrun(receipts, ticks, start=None, end=None, r=NOFEE):
+    start = ab.week_start_ms(FX_ARM) if start is None else start
+    end = start + 7 * D if end is None else end
+    return ab.replay_book("A", receipts, ticks, FX_UNI, start_ms=start, end_ms=end, rules=r)
+
+
+def test_forex_arm_time_is_monday_2026_11_30():
+    assert ab.FOREX_BOOKS_FROM_S == 1795996800
+    assert ab.week_start_ms(FX_ARM) == FX_ARM
+    assert ab.FOREX_BOOK_PAIRS == {"EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD"}
+
+
+def test_forex_refused_one_ms_before_arm():
+    res = fxrun([rc(FX_ARM - 1, {"EURUSD": 0.1})], [], start=FX_ARM - 7 * D)
+    assert [x[1] for x in res["refused"]] == ["excluded_class:EURUSD"]
+
+
+def test_forex_accepted_after_arm_and_fills_at_bid_ask():
+    t0 = FX_ARM + H
+    ticks = [tick("EURUSD", t0 + 3000, 1.1000, b=1.0999, k=1.1001),
+             tick("EURUSD", t0 + H, 1.1010, b=1.1009, k=1.1011)]
+    res = fxrun([rc(t0, {"EURUSD": 0.5}), rc(t0 + H - 3000, {"EURUSD": 0.0})], ticks)
+    assert res["refused"] == []
+    assert [f["px"] for f in res["fills"]] == [1.1001, 1.1009]
+
+
+def test_forex_window_spans_a_replay_started_before_arm():
+    # one replay over the arm instant: refused before, accepted after (keyed on t_recv_ms)
+    res = fxrun([rc(FX_ARM - H, {"EURUSD": 0.1}), rc(FX_ARM + H, {"USDJPY": -0.2})], [],
+                start=FX_ARM - D)
+    assert [x[1] for x in res["refused"]] == ["excluded_class:EURUSD"]
+
+
+def test_forex_other_pairs_still_refused_after_arm():
+    t0 = FX_ARM + H
+    res = fxrun([rc(t0, {"AUDNZD": 0.1}), rc(t0 + 1, {"USDCHF": 0.1})], [])
+    assert [x[1] for x in res["refused"]] == ["excluded_class:AUDNZD", "excluded_class:USDCHF"]
+
+
+def test_forex_fee_is_zero_crypto_unchanged():
+    assert ab.RULES_V1["fee_bps"]["forex"] == 0.0 and ab.RULES_V2["fee_bps"]["forex"] == 0.0
+    assert ab.RULES_V1["fee_bps"]["crypto"] == ab.CRYPTO_FEE_BPS
+    t0 = FX_ARM + H
+    ticks = [tick("EURUSD", t0 + 3000, 1.1), tick("EURUSD", t0 + 2 * H, 1.1)]
+    res = fxrun([rc(t0, {"EURUSD": 1.0}), rc(t0 + H, {"EURUSD": 0.0})], ticks, r=ab.RULES_V2)
+    assert len(res["fills"]) == 2
+    assert res["daily"][0]["eod_equity"] == pytest.approx(1.0, abs=1e-12)
+
+
+def test_forex_one_x_cap_only_after_arm():
+    t0 = FX_ARM + H
+    res = fxrun([rc(t0, {"GBPUSD": 1.0})], [])
+    assert res["refused"] == []
+    res = fxrun([rc(t0, {"GBPUSD": 1.01})], [])
+    assert [x[1] for x in res["refused"]] == ["pair_cap:GBPUSD"]
+    res = fxrun([rc(FX_ARM - H, {"GBPUSD": 1.0})], [], start=FX_ARM - D)
+    assert [x[1] for x in res["refused"]] == ["excluded_class:GBPUSD"]
+
+
+def test_crypto_still_capped_and_gross_still_one_after_arm():
+    t0 = FX_ARM + H
+    res = fxrun([rc(t0, {"BTCUSD": 0.26})], [])
+    assert [x[1] for x in res["refused"]] == ["pair_cap:BTCUSD"]
+    res = fxrun([rc(t0, {"EURUSD": 0.8, "BTCUSD": 0.25})], [])
+    assert [x[1] for x in res["refused"]] == ["gross_cap"]
+    res = fxrun([rc(t0, {"EURUSD": 0.75, "BTCUSD": 0.25})], [])
+    assert res["refused"] == []
+
+
+def test_class_allowed_and_pair_cap_helpers():
+    r = ab.RULES_V2
+    assert not ab.class_allowed("EURUSD", "forex", FX_ARM - 1, r)
+    assert ab.class_allowed("EURUSD", "forex", FX_ARM, r)
+    assert not ab.class_allowed("EURGBP", "forex", FX_ARM, r)
+    assert ab.class_allowed("BTCUSD", "crypto", 0, r)
+    assert ab.pair_cap_at("USDCAD", "forex", FX_ARM, r) == 1.0
+    assert ab.pair_cap_at("BTCUSD", "crypto", FX_ARM, r) == 0.25

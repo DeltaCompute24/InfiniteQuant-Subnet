@@ -17,8 +17,12 @@ price, as a venue position would). A target of 0 closes the pair. The book start
 1.0 and every money figure below is in units of that starting equity.
 
 ACCEPTANCE (at t_recv_ms, before any price is known)
-  * every pair must be in the caller-supplied universe and not in an excluded class (FX);
-  * every |target| <= per_pair_max_lev (0.25), else the WHOLE receipt is refused;
+  * every pair must be in the caller-supplied universe and not in an excluded class (FX),
+    except that from FOREX_BOOKS_FROM_S (2026-11-30 00:00 UTC, keyed on the receipt's own
+    t_recv_ms) the five FOREX_BOOK_PAIRS are allowed; see class_allowed();
+  * every |target| <= per_pair_max_lev (0.25), else the WHOLE receipt is refused; a
+    FOREX_BOOK_PAIRS pair on a receipt at or after FOREX_BOOKS_FROM_S is capped at
+    FOREX_BOOK_MAX_LEV (1.0) instead; see pair_cap_at();
   * gross Σ|declared target| after merging the receipt into the book's declared targets
     <= gross_max_lev (1.0), else the WHOLE receipt is refused;
   * at most max_changes_per_day (48) accepted receipts that change at least one declared
@@ -51,8 +55,8 @@ FILL
 
 FEES AND CARRY
   fee = fee_bps[class] / 1e4 × |Δqty| × fill_price, charged at the fill (= |Δlev| × equity).
-  Crypto is 2.9 bps per leg (PTN). Other classes default to the crypto rate until pinned
-  from PTN source (FEE_TODO). Carry is not modelled in v1; `carry_fn` is the hook.
+  Crypto is 2.9 bps per leg (PTN). Forex is 0 (Vanta charges no fee on forex). Other
+  classes default to the crypto rate until pinned from PTN source (FEE_TODO). Carry is not modelled in v1; `carry_fn` is the hook.
 
 EQUITY
   balance = 1 + realised P&L − fees − carry; unrealised = Σ qty × (mid − avg_entry);
@@ -112,6 +116,7 @@ _MONDAY_OFFSET_MS = 4 * DAY_MS
 CRYPTO_FEE_BPS = 2.9
 # TODO pin from PTN source: per-class fee for equities / indices / commodities / metals.
 FEE_TODO = CRYPTO_FEE_BPS
+FOREX_FEE_BPS = 0.0           # Vanta charges no fee on forex (Whit 2026-11-29)
 
 ENTITY_MIN_ALPHA = 40_000.0   # Whit 2026-11-03: raised from 10,000
 ENTITY_COMMIT_PREFIX = "sn89entity:"
@@ -123,7 +128,9 @@ RULES_V1 = MappingProxyType({
     "gross_max_lev": 1.0,
     "max_changes_per_day": 48,
     "excluded_classes": frozenset({"forex"}),
-    "fee_bps": MappingProxyType({"crypto": CRYPTO_FEE_BPS}),
+    # forex 0.0 (2026-11-29): no forex fill existed before FOREX_BOOKS_FROM_S, so adding the
+    # key changes no earlier result.
+    "fee_bps": MappingProxyType({"crypto": CRYPTO_FEE_BPS, "forex": FOREX_FEE_BPS}),
     "fee_bps_default": FEE_TODO,
     "half_spread_bps_default": 0.0,
     "elim_dd": 0.08,
@@ -227,6 +234,39 @@ def change_allowed(used: int, changed: dict, declared: dict, t_recv_ms: int, rul
     if int(t_recv_ms) < EXIT_RESERVE_FROM_S * 1000:
         return False
     return used < cap + EXIT_RESERVE_PER_DAY and reduces_only(changed, declared)
+
+
+# Forex books (Whit 2026-11-29): five majors open to books from FOREX_BOOKS_FROM_S, at up to
+# FOREX_BOOK_MAX_LEV per pair (the gross cap is unchanged), fee FOREX_FEE_BPS. Keyed on each
+# receipt's own t_recv_ms (same reason as the exit reserve): a weekly replay picks its rule set
+# once, at its start, so a new rule set would not reach a week already under way. The pairs
+# tick continuously as Polygon quotes (b/k) in the anchored HF shards, so they fill at b/k.
+# Never delete this once forex receipts exist; to close forex again add FOREX_BOOKS_UNTIL_S,
+# also keyed on t_recv_ms.
+FOREX_BOOKS_FROM_S = 1795996800       # 2026-11-30 00:00 UTC
+FOREX_BOOK_PAIRS = frozenset({"EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD"})
+FOREX_BOOK_MAX_LEV = 1.0
+
+
+def forex_book_pair(pair: str, cls, t_recv_ms: int) -> bool:
+    """True when `pair` is a forex book pair and the receipt is at or after the arm time."""
+    return (cls == "forex" and pair in FOREX_BOOK_PAIRS
+            and int(t_recv_ms) >= FOREX_BOOKS_FROM_S * 1000)
+
+
+def class_allowed(pair: str, cls, t_recv_ms: int, rules) -> bool:
+    """Whether a receipt at t_recv_ms may target `pair` of class `cls`. The one statement of the
+    class rule: the replay, the intake and the backtest all call this."""
+    if cls not in rules["excluded_classes"]:
+        return True
+    return forex_book_pair(pair, cls, t_recv_ms)
+
+
+def pair_cap_at(pair: str, cls, t_recv_ms: int, rules) -> float:
+    """The per-pair |target| cap for `pair` on a receipt at t_recv_ms."""
+    if forex_book_pair(pair, cls, t_recv_ms):
+        return FOREX_BOOK_MAX_LEV
+    return float(rules["per_pair_max_lev"])
 
 
 def book_rules_as_of(t_unix: float):
@@ -433,15 +473,15 @@ def _check_receipt(r: dict, declared: dict, universe: dict, rules) -> str | None
     targets = r.get("targets")
     if not isinstance(targets, dict):
         return "bad_targets"
-    excl = rules["excluded_classes"]
-    cap = float(rules["per_pair_max_lev"])
+    t_recv = int(r.get("t_recv_ms", 0))
     merged = dict(declared)
     for pair, lev in targets.items():
         cls = universe.get(pair)
         if cls is None:
             return f"unknown_pair:{pair}"
-        if cls in excl:
+        if not class_allowed(pair, cls, t_recv, rules):
             return f"excluded_class:{pair}"
+        cap = pair_cap_at(pair, cls, t_recv, rules)
         if isinstance(lev, bool) or not isinstance(lev, (int, float)):
             return f"bad_lev:{pair}"
         lev = float(lev)
