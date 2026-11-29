@@ -72,6 +72,9 @@ ELIMINATION
   at or after that instant eliminates when EOD equity < 0.97 × the same all-time EOD high
   (the high is NOT reset at the cutover). Keyed on each day end's own time, so a replay that
   starts before the date applies it from the date on. elim_dd_at() is the one statement.
+  From ELIM_DD_V3_FROM_S (2026-12-07 00:00 UTC, Whit 2026-11-29) the wall is 4%: a day end
+  at or after that instant eliminates when EOD equity < 0.96 × the same all-time EOD high
+  (the high is NOT reset at this cutover either). Day ends before it keep 3%.
 
 ACTIVITY
   A week (Monday 00:00 UTC to the next Monday) is ACTIVE when the book had at least one
@@ -177,10 +180,17 @@ if V2_FROM_S is not None:
 # below), measured from the unchanged all-time EOD high.
 ELIM_DD_V2 = 0.03
 ELIM_DD_V2_FROM_S = 1794787200        # 2026-11-16 00:00 UTC
+# 4% wall (Whit 2026-11-29), same keying and same unchanged all-time EOD high. Books are copied
+# onto Instant Funded accounts (3% limit) at 0.75 size from the same instant, so a 4% book
+# drawdown is 3% on the copy. Never edit V2: day ends before V3 keep 3%.
+ELIM_DD_V3 = 0.04
+ELIM_DD_V3_FROM_S = 1796601600        # 2026-12-07 00:00 UTC
 
 
 def elim_dd_at(t_ms: int, rules) -> float:
     """The elimination drawdown in force at the day end t_ms."""
+    if int(t_ms) >= ELIM_DD_V3_FROM_S * 1000:
+        return ELIM_DD_V3
     if int(t_ms) >= ELIM_DD_V2_FROM_S * 1000:
         return ELIM_DD_V2
     return float(rules["elim_dd"])

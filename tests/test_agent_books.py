@@ -774,3 +774,48 @@ def test_class_allowed_and_pair_cap_helpers():
     assert ab.class_allowed("BTCUSD", "crypto", 0, r)
     assert ab.pair_cap_at("USDCAD", "forex", FX_ARM, r) == 1.0
     assert ab.pair_cap_at("BTCUSD", "crypto", FX_ARM, r) == 0.25
+
+
+# ── the 4% wall from 2026-12-07 00:00 UTC (Whit 2026-11-29) ─────────────────
+CUT3 = ab.ELIM_DD_V3_FROM_S * 1000           # a Monday 00:00 UTC
+
+
+def test_v3_cutover_is_monday_2026_12_07():
+    assert ab.ELIM_DD_V3_FROM_S == 1796601600
+    assert ab.week_start_ms(CUT3) == CUT3
+    assert ab.ELIM_DD_V2 == 0.03 and ab.ELIM_DD_V2_FROM_S == 1794787200
+
+
+def test_elim_dd_at_switches_to_4pct_at_v3():
+    assert ab.elim_dd_at(CUT3 - 1, ab.RULES_V2) == 0.03
+    assert ab.elim_dd_at(CUT3, ab.RULES_V2) == 0.04
+    assert ab.elim_dd_at(CUT3 + 30 * D, ab.RULES_V1) == 0.04
+    assert ab.elim_dd_at(CUT - 1, ab.RULES_V1) == 0.08
+
+
+def test_day_end_before_v3_still_eliminates_at_3pct():
+    # 3.5% down at the day end of 12-05 (before the cutover): eliminated under 3%.
+    res = _dd_book_at(CUT3 - 2 * D, 0.035)
+    assert res["eliminated_at_ms"] == CUT3 - D
+
+
+def test_4pct_wall_after_v3():
+    assert _dd_book_at(CUT3, 0.035)["eliminated_at_ms"] is None
+    assert _dd_book_at(CUT3, 0.04)["eliminated_at_ms"] is None          # strict rule
+    assert _dd_book_at(CUT3, 0.0401)["eliminated_at_ms"] == CUT3 + D
+
+
+def test_v3_high_not_reset_and_replay_spans_cutover():
+    # One replay over the cutover. New high before it, 3.5% below that high only after it:
+    # survives (4%). Then 4.5% below the SAME pre-cutover high: eliminated.
+    t0 = CUT3 - 3 * D + H
+    ticks = [tick("BTCUSD", t0 + 3000, 100.0),
+             tick("BTCUSD", t0 + 2 * H, 120.0),              # EOD 1.05: new all-time high
+             tick("BTCUSD", CUT3 + 2 * H, 105.3),            # 1.01325 = 3.5% below 1.05
+             tick("BTCUSD", CUT3 + D + 2 * H, 101.1)]        # 1.00275 = 4.5% below 1.05
+    res = run([rc(t0, {"BTCUSD": 0.25})], ticks, start=CUT3 - 3 * D, end=CUT3 + 4 * D)
+    assert res["eliminated_at_ms"] == CUT3 + 2 * D
+    by_t = {d["t_ms"]: d for d in res["daily"]}
+    assert by_t[CUT3 + D]["eliminated"] is False
+    assert by_t[CUT3 + D]["ath"] == pytest.approx(1.05)
+    assert by_t[CUT3 + 2 * D]["ath"] == pytest.approx(1.05)
