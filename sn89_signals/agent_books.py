@@ -505,6 +505,22 @@ def _check_receipt(r: dict, declared: dict, universe: dict, rules) -> str | None
     return None
 
 
+# One-time operator credits to a book's balance, in equity units, applied at t_ms (2026-12-19).
+# Each row restores a loss our own runner caused, never a trading loss. Dated and keyed on the
+# account, so a replay before t_ms is unchanged. Never edit or delete a row once committed.
+#
+# _100000114 (web:395): on 2026-12-16 19:01:22 UTC the book switched algo (funding-proxy-4h -> mom4)
+# and the runner did not close the previous algo's KPEPEUSD / ARBUSD / HYPEUSD shorts (0.1 each).
+# They ran until the 2026-12-19 08:02:58 close. Credit = qty x (close px - px at the switch) per
+# pair, switch px = Hyperliquid 1m close: KPEPE 30.84065 x (0.004259 - 0.003637) = 0.019183,
+# ARB 1.105503 x (0.1122 - 0.09902) = 0.014571, HYPE 0.00182024 x (66.334 - 63.319) = 0.005488.
+BOOK_CREDITS: dict = {
+    "5Hdvy1Msc9Su6U7kcJQRFnc39NNVumAcPnqFLoHqZ4Uix6g3_100000114": (
+        (1797668178578, 0.039242, "stranded shorts after algo switch 2026-12-16"),
+    ),
+}
+
+
 def replay_book(account: str, receipts: list, ticks: list, universe: dict, *,
                 start_ms: int, end_ms: int, rules=None, half_spread_bps: dict | None = None,
                 carry_fn=None, ticks_sorted: bool = False, dd_seed: tuple | None = None,
@@ -649,6 +665,22 @@ def replay_book(account: str, receipts: list, ticks: list, universe: dict, *,
 
     split_i: dict = {}
 
+    credits = sorted(BOOK_CREDITS.get(account, ()))
+    credit_i = [0]
+    credited: list = []
+
+    def apply_credits(tms):
+        # Book state only changes on ticks and day ends, so applying a credit at the first of
+        # either at or after its t_ms is exact for every EOD, fill size and weekly figure.
+        while credit_i[0] < len(credits) and credits[credit_i[0]][0] <= tms:
+            c_ms, amt, note = credits[credit_i[0]]
+            credit_i[0] += 1
+            if c_ms < start_ms or eliminated_at is not None:
+                continue
+            book.realised += float(amt)
+            credited.append({"t_ms": c_ms, "amount": float(amt), "note": note})
+            series.append((c_ms, book.equity()))
+
     def apply_splits(pair, tms):
         acts = SPLITS.get(pair)
         if not acts:
@@ -735,12 +767,14 @@ def replay_book(account: str, receipts: list, ticks: list, universe: dict, *,
             while ri < len(rs) and int(rs[ri]["t_recv_ms"]) < next_b:
                 accept(rs[ri])
                 ri += 1
+            apply_credits(next_b)
             boundary(next_b)
             next_b += DAY_MS
         while ri < len(rs) and int(rs[ri]["t_recv_ms"]) <= tms:
             accept(rs[ri])
             ri += 1
         if tms >= start_ms:
+            apply_credits(tms)
             on_tick(t)
         elif t["a"] in universe:
             apply_splits(t["a"], tms)
@@ -751,6 +785,7 @@ def replay_book(account: str, receipts: list, ticks: list, universe: dict, *,
         while ri < len(rs) and int(rs[ri]["t_recv_ms"]) < next_b:
             accept(rs[ri])
             ri += 1
+        apply_credits(next_b)
         boundary(next_b)
         next_b += DAY_MS
     while ri < len(rs) and int(rs[ri]["t_recv_ms"]) <= end_ms:
@@ -768,7 +803,8 @@ def replay_book(account: str, receipts: list, ticks: list, universe: dict, *,
             "equity": book.equity(), "balance": book.balance(),
             "unrealised": book.unrealised(), "ath": ath, "positions": positions,
             "declared": dict(sorted(declared.items())),
-            "open_week_buckets": len(week_fill_buckets), "max_dd": dd["max"]}
+            "open_week_buckets": len(week_fill_buckets), "max_dd": dd["max"],
+            **({"credits": credited} if credited else {})}
 
 
 def replay_books(receipts: list, ticks: list, universe: dict, *, start_ms: int,
