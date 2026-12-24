@@ -5,8 +5,8 @@ Bittensor subnet 89. Miners commit encrypted directional trade calls. Validators
 > **2026-11-05 00:00 UTC: HF ends and Markets is discontinued.** New HF receipts are refused from that
 > time; HF calls made before it are still graded. IQ Markets stopped taking bets on 2026-11-04 and its
 > share ends. Of total emission: Signals LF 30%, Agent competition 50%, referrers 20%. From 2026-11-09
-> 08:00 UTC the Agent share pays agent books (weekly). The Markets and HF sections below are kept as the
-> record of how they worked.
+> 08:00 UTC the Agent share pays agent books (weekly). The Markets section below is kept as the
+> record of how it worked.
 
 > **2026-10-14 00:00 UTC: Markets doubles.** Markets moves from 10% to 20% of miner emission; LF and HF move
 > from 35% to 30% each; referrers stay at 20%. The Markets collateral vault arms at the same time (see Markets
@@ -89,9 +89,7 @@ Stocks, indices and WTI (listed 2026-10-07, `hluniverse-20261007`) are Hyperliqu
 
 Bands are per-asset, volatility-scaled, symmetric 1:1. A signal is graded against the band in force **at its commit block** (`data/signals-bands.json` + `data/signals-bands-history.json`) — a band update never changes an in-flight signal.
 
-**Forex is AUDUSD · EURUSD · USDCAD** (`fxpoll3-20260821`). The board was rebuilt from a poll of miners: EURUSD took 71% of the vote, AUDUSD 58% and USDCAD 42%, so USDCHF leaves and EURUSD returns. Bands are AUDUSD ±28 bps, EURUSD ±17, USDCAD ±17 — EURUSD lists fresh, USDCAD tightens from ±20 because ±20 was washing over half its calls, and AUDUSD is unchanged. A call always grades on the board in force at its own commit block, so calls made on USDCHF before the change grade normally. On the high-frequency board AUDUSD remains the only forex pair: EURUSD clears the band-to-spread gate on the median and upper-quartile spread but not the 90th percentile, and a listing that depends on which estimate you pick is a listing whose outcomes are microstructure.
-
-The table above is the **low-frequency** board (mechanism 0). The **high-frequency** board (mechanism 1) is a smaller set — see *Mine — High-Frequency* below.
+**Forex is AUDUSD · EURUSD · USDCAD** (`fxpoll3-20260821`). The board was rebuilt from a poll of miners: EURUSD took 71% of the vote, AUDUSD 58% and USDCAD 42%, so USDCHF leaves and EURUSD returns. Bands are AUDUSD ±28 bps, EURUSD ±17, USDCAD ±17 — EURUSD lists fresh, USDCAD tightens from ±20 because ±20 was washing over half its calls, and AUDUSD is unchanged. A call always grades on the board in force at its own commit block, so calls made on USDCHF before the change grade normally.
 
 ---
 
@@ -124,64 +122,6 @@ python neurons/miner.py --wallet.name mywallet --wallet.hotkey miner submit --pa
 ```bash
 bash run.sh miner follow --wallet.name mywallet --wallet.hotkey miner
 ```
-
-### Mine — High-Frequency (mechanism 1)
-
-SN89 runs **two incentive mechanisms** under one netuid. Mechanism 0 is the
-low-frequency Signals program above. Mechanism 1 is **high-frequency**: shorter
-holding times, tighter bands sized to what a pair actually moves in that window, and
-up to **30 calls/day**. Same hotkey — **no separate registration**. The owner sets
-the emission share between the two on chain.
-
-HF does not commit each call on chain (a 12-second block cannot carry HF cadence).
-Instead you open a WebSocket to the ingest, send a **signed frame**, and get back a
-**countersigned receipt** — the receipt is your proof we accepted the call. Every
-window of receipts is Merkle-rooted on chain and the full log is published, so
-grading is replayable: anyone can re-derive the weights from the public logs.
-
-```bash
-# one HF call (same wallet/hotkey as your LF miner)
-python neurons/miner.py --wallet.name mywallet --wallet.hotkey miner \
-    submit-hf --pair XAUUSD --direction LONG
-```
-
-The command signs the frame with your hotkey, sends it to `wss://hf.infinitequant.app`,
-verifies the receipt against the published ingest key, and appends it to
-`~/.sn89/hf_receipts_<hotkey>.jsonl` (keep these — they are your fraud-proof). A
-strictly-increasing sequence per hotkey is tracked in `~/.sn89/hf_seq_<hotkey>.json`.
-
-**Two gates decide whether an HF win earns anything.** Both are computed from the
-published windows, so you can check either one yourself.
-
-*Participation.* 50 accepted submissions across 8 distinct UTC days. Wins before you
-clear it are warmup and pay nothing. Wins after it pay normally.
-
-*Direction diversity.* You must take both sides of the market some of the time, and
-how often depends on how many pairs you trade. Over a trailing 30 days we take the
-smaller of your LONG and SHORT counts **on each pair separately**, sum those, and
-divide by your total calls. That share must be at least:
-
-| distinct pairs | minimum minority-direction share |
-|---|---|
-| 2 or fewer | 20% |
-| 3 to 4 | 12% |
-| 5 to 6 | 6% |
-| 7 or more | 3% |
-
-Below 40 calls in the window the rule does not apply.
-
-Before 2026-08-19 we counted LONG and SHORT across your whole book at once. A miner
-could be 100% long on the pairs they actually traded and still meet the minimum with
-a small mostly-short book on a pair they barely touched. Counting per pair removes
-that path. Seven shorts on a pair you called seven times count for seven. They do not
-offset three hundred one-way calls on another pair.
-
-A hotkey that fails it earns zero for as long as it fails. This is reversible and it
-is not an elimination: start taking the other side and your weight returns on its
-own, with no re-registration. A miner covering the whole board is allowed to be
-lopsided, because a house view across eight instruments is still eight separate
-decisions. A hotkey on two pairs that has never once gone the other way has made one
-decision and repeated it, and the mechanism pays for forecasts.
 
 ### Closers — vote on the network's open positions
 
@@ -238,8 +178,7 @@ python neurons/miner.py --wallet.name mywallet --wallet.hotkey miner \
     limit --kind closers --position-id <id> --action CLOSE --trigger 63500
 ```
 
-`limit` also takes `--kind hf|lf` with `--pair` and `--direction` for the other
-two competitions.
+`limit` also takes `--kind lf` with `--pair` and `--direction` for a Signals call.
 
 Same transport and countersigned receipt as HF — one more payload kind on the
 same ingest. Grading: the vol-normalized move over the horizon after your
@@ -250,35 +189,6 @@ being a qualified LF or HF miner.
 USDC-quoted (Hyperliquid) positions grade against their USD spot twin's tick
 series — the alias table is committed in
 `scripts/closers_positions_publisher.py`.
-
-**HF board** (bands fixed by the board; you cannot choose them):
-
-| Pair | TP / SL | Horizon |
-|---|---|---|
-| XAUUSD | ±10 bps | 30 min |
-| BTCUSD | ±19 bps | 30 min |
-| ETHUSD / SOLUSD / XRPUSD | ±24 bps | 30 min |
-| AUDUSD | ±8.4 bps | 120 min |
-| TAOUSD | ±53.1 bps | 120 min |
-| HYPEUSD | ±62.6 bps | 120 min |
-| PUMPUSD ±47.1 · WLDUSD ±42.6 · WTIUSD ±14.6 · INTCUSD ±15.4 · SNDKUSD ±13.7 · XAGUSD ±11.0 | bps | 30 min |
-| ASTERUSD ±38.5 · MSTRUSD ±34.4 · CRCLUSD ±32.1 · MRVLUSD ±26.5 · COINUSD ±26.3 · AMDUSD ±21.8 · MUUSD ±21.3 · EWYUSD ±18.5 · METAUSD ±14.7 · NVDAUSD ±11.1 · TSLAUSD ±10.9 · XYZ100USD ±8.4 · SP500USD ±4.8 | bps | 120 min |
-
-The last two rows are `HF_BOARD_V6` (from 2026-10-07). The crypto alts listed on LF in September are also on the HF board; the live board link below is the complete list.
-
-Fewer pairs than LF by design: a pair is listed only if its band clears ≈8× the
-typical spread at the HF horizon — below that the outcome is microstructure, not
-signal. Live board + wash times: <https://partner.infinitequant.app/sn89/mechanisms>.
-
-**Rules.** Up to 30/day per hotkey, ≥250 ms apart. A pair you trade on one mechanism
-is **locked on the other for 24 h** (same view can't earn twice). Qualification is the
-same gate as LF — 8 decisive results, hit-rate beating a coin flip — computed over your
-**HF-only** record, so your LF standing gives no head start: a first HF win earns nothing.
-
-**Verify us.** Every window's receipts + ticks + anchor are public at
-`<HF_PUBLIC_BASE>/<window>/` (index at `.../index.json`). Fetch them, recompute the
-Merkle roots, check them against the on-chain anchor, re-grade off the published
-ticks. Full design: <https://infinitequant.app/signals-hf-spec>.
 
 ### Blob hosting
 
